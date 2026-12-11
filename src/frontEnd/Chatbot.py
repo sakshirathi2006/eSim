@@ -35,6 +35,10 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import QTimer, Qt, pyqtSignal, QSize, QThread
 from PyQt6.QtGui import QTextCursor, QKeyEvent, QDragEnterEvent, QDropEvent
 from configuration.Appconfig import Appconfig
+from ngspiceSimulation.simulation_results import (
+    list_available_signals,
+    calculate_signal_statistics,
+)
 from datetime import datetime
 import re
 import json
@@ -1059,8 +1063,9 @@ class ChatbotGUI(QWidget):
     _TYPING_ANCHOR = '<a name="_typing_anchor_"></a>'
     _STREAM_ANCHOR = '<a name="_stream_anchor_"></a>'
 
-    def __init__(self):
+    def __init__(self, dock_area=None):
         super().__init__()
+        self.dock_area = dock_area
         self.setWindowTitle("eSim AI Assistant")
         self.setMinimumSize(420, 340)
         self.resize(430, 350)
@@ -2756,6 +2761,138 @@ class ChatbotGUI(QWidget):
 
     # ── Main chat logic ──────────────────────────────────────────────
 
+    def _handle_simulation_results_question(self, user_text: str):
+        """Answer supported questions using the currently loaded simulation data."""
+        text = user_text.casefold()
+
+        list_intents = (
+            "available signals", "list signals", "show signals",
+            "what signals", "which signals", "signal names",
+        )
+        stat_aliases = {
+            "peak_to_peak": ("peak-to-peak", "peak to peak", "peak-to peak", "p-p"),
+            "min": ("minimum", "min"),
+            "max": ("maximum", "max"),
+            "mean": ("average", "mean", "avg"),
+            "rms": ("rms", "root mean square"),
+        }
+
+        wants_signal_list = any(phrase in text for phrase in list_intents)
+        requested_stats = [
+            stat for stat, aliases in stat_aliases.items()
+            if any(
+                re.search(r"\b" + re.escape(alias) + r"\b", text)
+                for alias in aliases
+            )
+        ]
+        wants_statistics = bool(
+            re.search(r"\b(statistics?|measurements?)\b", text)
+        )
+        result_context = bool(
+            re.search(
+                r"\b(what is|what's|calculate|show|find|tell me|give me|"
+                r"report|measure|value|result|results|of|for)\b",
+                text,
+            )
+        )
+
+        if (
+            not wants_signal_list
+            and not wants_statistics
+            and not (requested_stats and result_context)
+        ):
+            return None
+
+        dock_area = getattr(self, "dock_area", None)
+        if dock_area is None:
+            return "Simulation results are not available: eSim's project window is not connected to the chatbot."
+
+        try:
+            current_project = dock_area.obj_appconfig.current_project
+            project_path = current_project.get("ProjectName")
+            if not project_path:
+                return "Please open an eSim project and load its simulation results first."
+
+            dock = dock_area._live_tool_dock("plotting", project_path)
+            plot_widget = getattr(dock, "_tool_widget", None) if dock is not None else None
+            data = getattr(plot_widget, "obj_dataext", None)
+            if data is None or not getattr(data, "NBList", None):
+                return (
+                    "I couldn't find loaded simulation results for this project. "
+                    "Open the existing simulation plot and load its results, then ask again."
+                )
+            signal_names = data.NBList
+            signal_arrays = data.y
+        except Exception:
+            return "I couldn't access the currently loaded simulation results. Please check that the simulation plot is open and loaded."
+
+        if wants_signal_list:
+            signals = list_available_signals(signal_names)
+            if not signals:
+                return "No signal names are available in the loaded simulation results."
+            return "Available simulation signals:\n" + "\n".join(
+                f"- {name}" for name in signals
+            )
+
+        # Match an actual signal name in the question; prefer the longest name.
+        matches = [
+            str(name).strip() for name in signal_names
+            if str(name).strip() and str(name).strip().casefold() in text
+        ]
+        matches.sort(key=len, reverse=True)
+
+        # eSim plot_i2 probes create a zero-volt source named v_<probe>.
+        # Ngspice reports its current as i(v_<probe>), for example i(v_u1).
+        # Resolve a probe reference only when that exact current signal is loaded.
+        if not matches:
+            probe_matches = []
+            for name in signal_names:
+                signal = str(name).strip()
+                probe_signal = re.fullmatch(
+                    r"i\(v_(.+)\)", signal, flags=re.IGNORECASE
+                )
+                if not probe_signal:
+                    continue
+
+                probe_reference = probe_signal.group(1)
+                reference_pattern = (
+                    r"(?<![a-z0-9_])"
+                    + re.escape(probe_reference)
+                    + r"(?![a-z0-9_])"
+                )
+                if re.search(reference_pattern, text, flags=re.IGNORECASE):
+                    probe_matches.append(signal)
+
+            matches = sorted(probe_matches, key=len, reverse=True)
+        if not matches:
+            signals = list_available_signals(signal_names)
+            available = ", ".join(signals) if signals else "none"
+            return (
+                "Please include the exact signal name in your question. "
+                f"Available signals: {available}"
+            )
+        if len(matches) > 1 and len(matches[0]) == len(matches[1]):
+            return "Your question matches multiple signal names. Please specify one exact signal name."
+
+        try:
+            stats = calculate_signal_statistics(signal_names, signal_arrays, matches[0])
+        except ValueError as exc:
+            return str(exc)
+
+        labels = {
+            "min": "Minimum",
+            "max": "Maximum",
+            "mean": "Mean",
+            "rms": "RMS",
+            "peak_to_peak": "Peak-to-peak",
+        }
+        selected_stats = requested_stats or list(labels)
+        lines = [f"Simulation results for {stats['signal']}:"]
+        lines.append(f"Samples used: {stats['sample_count']}")
+        for key in selected_stats:
+            lines.append(f"{labels[key]}: {stats[key]:.6g}")
+        return "\n".join(lines)
+
     def ask_ollama(self):
         user_text = self.user_input.text().strip()
         staged_paths = list(self._staged_images)
@@ -2764,9 +2901,19 @@ class ChatbotGUI(QWidget):
         if self._is_generating:
             return
 
-        # Guard: prevent sending when no valid model is available
+        # Check whether this text question can be answered directly from
+        # loaded simulation data before requiring an Ollama model.
+        results_response = None
+        if user_text and not staged_paths:
+            results_response = self._handle_simulation_results_question(user_text)
+
+        # Ordinary AI and image requests still require an available model.
         selected = self.model_combo.currentText()
-        if not selected or selected == "No models found" or selected == "Loading models…":
+        if results_response is None and (
+            not selected
+            or selected == "No models found"
+            or selected == "Loading models…"
+        ):
             self.status_label.setText(
                 "⚠️ No model available. Make sure Ollama is running "
                 "and you have pulled a model."
@@ -2869,6 +3016,11 @@ class ChatbotGUI(QWidget):
         self._last_user_text = user_text
         self._retry_history = list(self.chat_history)
         self._start_thinking()
+
+        # Display the answer already obtained from loaded simulation data.
+        if results_response is not None:
+            self.display_response(results_response)
+            return
 
         # EXTRACTED: helper method to launch OllamaWorker
         self._launch_text_worker(self.chat_history)

@@ -180,6 +180,7 @@ class Application(QtWidgets.QMainWindow):
         if ChatbotGUI is None:
             return
         self.chatbot_window = ChatbotGUI()
+        self.chatbot_window.dock_area = self.obj_Mainview.obj_dockarea
 
         # ── Dock widget (embedded in main window) ──────────────────────
         self.chatbot_dock = QtWidgets.QDockWidget("🤖 eSim AI Assistant", self)
