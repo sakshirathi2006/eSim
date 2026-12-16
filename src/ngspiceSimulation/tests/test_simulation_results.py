@@ -27,6 +27,7 @@ def test_calculate_signal_statistics():
     assert result["min"] == -2.0
     assert result["max"] == 3.0
     assert result["mean"] == pytest.approx(2.0 / 3.0)
+    assert result["std"] == pytest.approx(np.std([1.0, -2.0, 3.0]))
     assert result["rms"] == pytest.approx(np.sqrt(14.0 / 3.0))
     assert result["peak_to_peak"] == 5.0
 
@@ -102,4 +103,76 @@ def test_blank_signal_name_is_rejected():
             ["v(out)"],
             [np.array([1.0, 2.0])],
             "   ",
+        )
+
+def test_transient_rms_is_time_weighted_for_non_uniform_samples():
+    result = calculate_signal_statistics(
+        ["v(out)"],
+        [np.array([0.0, 2.0, 2.0])],
+        "v(out)",
+        time_values=np.array([0.0, 1.0, 3.0]),
+    )
+
+    # Integral of y^2: 2 + 8 = 10; duration = 3.
+    assert result["rms"] == pytest.approx(np.sqrt(10.0 / 3.0))
+    assert result["rms_method"] == "time-weighted"
+
+
+def test_transient_rms_rejects_non_finite_signal_samples():
+    with pytest.raises(ValueError, match="all signal samples to be finite"):
+        calculate_signal_statistics(
+            ["v(out)"],
+            [np.array([1.0, np.nan, 3.0])],
+            "v(out)",
+            time_values=np.array([0.0, 1.0, 2.0]),
+        )
+
+
+def test_transient_rms_rejects_misaligned_time_axis():
+    with pytest.raises(ValueError, match="different lengths"):
+        calculate_signal_statistics(
+            ["v(out)"],
+            [np.array([1.0, 2.0, 3.0])],
+            "v(out)",
+            time_values=np.array([0.0, 1.0]),
+        )
+
+
+def test_rms_remains_sample_based_without_time_axis():
+    result = calculate_signal_statistics(
+        ["v(out)"],
+        [np.array([1.0, 2.0, 3.0])],
+        "v(out)",
+    )
+
+    assert result["rms"] == pytest.approx(np.sqrt(14.0 / 3.0))
+    assert result["rms_method"] == "sample-based"
+
+
+def test_short_signal_name_does_not_match_substrings():
+    with pytest.raises(ValueError, match="was not found"):
+        calculate_signal_statistics(
+            ["minimum", "points"],
+            [np.array([1.0, 2.0]), np.array([3.0, 4.0])],
+            "in",
+        )
+
+
+def test_transient_rms_rejects_non_finite_time_values():
+    with pytest.raises(ValueError, match="time axis contains non-finite values"):
+        calculate_signal_statistics(
+            ["v(out)"],
+            [np.array([1.0, 2.0, 3.0])],
+            "v(out)",
+            time_values=np.array([0.0, np.nan, 2.0]),
+        )
+
+
+def test_transient_rms_rejects_non_increasing_time_values():
+    with pytest.raises(ValueError, match="strictly increasing transient time values"):
+        calculate_signal_statistics(
+            ["v(out)"],
+            [np.array([1.0, 2.0, 3.0])],
+            "v(out)",
+            time_values=np.array([0.0, 1.0, 1.0]),
         )

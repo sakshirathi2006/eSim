@@ -22,7 +22,7 @@ else:
 from chatbot.chatbot_thread import (
     OllamaWorker, OllamaVisionWorker, MicWorker,
     OllamaStatusWorker, ModelFetchWorker,
-    ModelPullWorker, REQUIRED_MODELS, VISION_MODEL,   
+    ModelPullWorker, REQUIRED_MODELS, VISION_MODEL,
     detect_topic_switch, get_stt_backend,
     VISION_MODEL_KEYWORDS,
 )
@@ -1045,7 +1045,7 @@ class ChatSidebar(QWidget):
                                         pass
                 except Exception as ex:
                     print(f"Error cleaning up session clipboard images: {ex}")
-                
+
                 os.remove(path)
         except Exception:
             pass
@@ -1089,6 +1089,11 @@ class ChatbotGUI(QWidget):
         self._current_session_kind = "text"
         self._session_title_override = None
         self._is_generating = False
+        self._pending_ollama_request = False
+        self._model_fetch_in_progress = False
+        self._model_setup_in_progress = False
+        self._boot_in_progress = False
+        self._failed_model_pulls = []
         self._images_store = {}
         self._last_image_paths = []
 
@@ -1471,99 +1476,119 @@ class ChatbotGUI(QWidget):
         # ── Startup: headless server + auto-pull ─────────────────────────────
 
     def _startup_check(self):
-        """
-        Called once on startup.
-        1. If Ollama is not running, start it headlessly.
-        2. Check which required models are missing.
-        3. Pull each missing model one-by-one with live progress.
-        """
-        from chatbot.chatbot_thread import is_ollama_running, start_ollama
-
-        self.user_input.setEnabled(False)
-        self.send_button.setEnabled(False)
-        self.status_label.setText("🔄 Starting Ollama server…")
-
-        if not is_ollama_running():
-            self.status_label.setText("🔄 Starting Ollama in background…")
-            # start_ollama blocks for up to 30s waiting for the server
-            # Run it in a thread so the UI does not freeze
-            self._ollama_start_worker = OllamaStatusWorker()
-            self._ollama_start_worker.result_signal.connect(self._on_server_ready)
-            # Reuse OllamaStatusWorker just to trigger a background start
-            QTimer.singleShot(0, lambda: self._boot_server_then_check())
-        else:
+        """Start Ollama automatically while keeping local result queries available."""
+        from chatbot.chatbot_thread import is_ollama_running
+        self.user_input.setEnabled(True)
+        self.send_button.setEnabled(True)
+        if is_ollama_running():
+            self._was_ollama_offline = False
+            self.status_label.setText("Checking installed Ollama models...")
             self._check_and_pull_models()
+        else:
+            self._was_ollama_offline = True
+            self.status_label.setText("Starting Ollama in the background...")
+            QTimer.singleShot(0, self._boot_server_then_check)
 
     def _boot_server_then_check(self):
-        """Run start_ollama() in a background thread, then check models."""
-        from chatbot.chatbot_thread import start_ollama
-
+        """Start Ollama once in a background thread."""
+        if self._boot_in_progress:
+            return
+        self._boot_in_progress = True
+        try:
+            from chatbot.chatbot_thread import start_ollama
+        except Exception as exc:
+            self._boot_in_progress = False
+            self._pending_ollama_request = False
+            self.user_input.setEnabled(True)
+            self.send_button.setEnabled(True)
+            self.status_label.setText(
+                f"Could not start Ollama: {exc}. Simulation-result questions remain available; general AI chat requires Ollama."
+            )
+            return
         class _BootWorker(QThread):
             result_ready = pyqtSignal(bool)
             def run(self):
-                self.result_ready.emit(start_ollama())
-
+                try:
+                    self.result_ready.emit(bool(start_ollama()))
+                except Exception:
+                    self.result_ready.emit(False)
         self._boot_worker = _BootWorker()
         self._boot_worker.result_ready.connect(self._on_server_ready)
         self._boot_worker.start()
 
     def _on_server_ready(self, success: bool):
+        self._boot_in_progress = False
         if success:
-            self.status_label.setText("✅ Ollama server is running.")
+            self._was_ollama_offline = False
+            self.status_label.setText("Ollama is running. Checking installed models...")
             self._check_and_pull_models()
         else:
-            self.status_label.setText(
-                "❌ Could not start Ollama. "
-                "Please install it from https://ollama.com and restart eSim."
-            )
-            # Leave input disabled
-
-    def _check_and_pull_models(self):
-        """Check installed models and pull anything that is missing."""
-        from chatbot.chatbot_thread import _fetch_model_names
-        try:
-            installed = _fetch_model_names()
-        except Exception:
-            installed = []
-
-        installed_lower = [m.lower() for m in installed]
-        missing = [
-            m for m in REQUIRED_MODELS
-            if not any(m.lower() in i for i in installed_lower)
-        ]
-
-        if not missing:
-            self.status_label.setText("✅ All models ready!")
+            self._pending_ollama_request = False
             self.user_input.setEnabled(True)
             self.send_button.setEnabled(True)
+            self.status_label.setText("Ollama could not start. Simulation-result questions remain available; general AI chat requires Ollama.")
+
+    def _check_and_pull_models(self):
+        """Check installed models and pull missing required models once."""
+        if self._model_setup_in_progress or self._model_fetch_in_progress:
+            return
+        self._model_setup_in_progress = True
+        try:
+            from chatbot.chatbot_thread import _fetch_model_names
+            installed = _fetch_model_names()
+        except Exception as exc:
+            self._model_setup_in_progress = False
+            self.user_input.setEnabled(True)
+            self.send_button.setEnabled(True)
+            self.status_label.setText(
+                f"Could not check Ollama models: {exc}. Try again when Ollama is available."
+            )
+            return
+        installed_lower = [name.lower() for name in installed]
+        missing = [
+            model for model in REQUIRED_MODELS
+            if not any(model.lower() in name for name in installed_lower)
+        ]
+        self._failed_model_pulls = []
+        if not missing:
+            self._model_setup_in_progress = False
+            self.status_label.setText("All required models are ready!")
+            self.user_input.setEnabled(True)
+            self.send_button.setEnabled(True)
+            self._populate_models()
             self._update_ollama_status()
             return
-
-        # Pull missing models one by one
         self._pull_queue = missing
         self._pull_next_model()
 
     def _pull_next_model(self):
         if not self._pull_queue:
-            self.status_label.setText("✅ All models downloaded and ready!")
+            self._model_setup_in_progress = False
             self.user_input.setEnabled(True)
             self.send_button.setEnabled(True)
+            if self._failed_model_pulls:
+                failed = ", ".join(self._failed_model_pulls)
+                self.status_label.setText(
+                    f"Some model downloads failed: {failed}. General AI chat may be unavailable."
+                )
+            else:
+                self.status_label.setText("All required models downloaded and ready!")
             self._populate_models()
             return
 
         model = self._pull_queue.pop(0)
-        self.status_label.setText(f"⬇️ Downloading {model}… 0%")
+        self._current_model_pull = model
+        self.status_label.setText(f"Downloading {model}... 0%")
         self._pull_worker = ModelPullWorker(model)
         self._pull_worker.progress_signal.connect(self.status_label.setText)
         self._pull_worker.done_signal.connect(self._on_model_pulled)
         self._pull_worker.start()
 
     def _on_model_pulled(self, success: bool):
-        if success:
-            self._pull_next_model()   # pull the next one in the queue
-        else:
-            # Failed but continue trying the rest
-            self._pull_next_model()
+        if not success:
+            failed_model = getattr(self, "_current_model_pull", "unknown model")
+            self._failed_model_pulls.append(failed_model)
+        self._pull_next_model()
 
     # ── Streaming helpers ─────────────────────────────────────────────
 
@@ -2068,7 +2093,7 @@ class ChatbotGUI(QWidget):
             """)
             if self._was_ollama_offline:
                 self._was_ollama_offline = False
-                self._populate_models()
+                self._check_and_pull_models()
         else:
             self.ollama_status_label.setText("🔴 Offline")
             self.ollama_status_label.setStyleSheet("""
@@ -2271,7 +2296,7 @@ class ChatbotGUI(QWidget):
                 in_use.add(os.path.normpath(p))
             for p in getattr(self, '_last_image_paths', []):
                 in_use.add(os.path.normpath(p))
-            
+
             # List files in the directory and delete those not in use
             for fname in os.listdir(tmp_dir):
                 fpath = os.path.join(tmp_dir, fname)
@@ -2565,6 +2590,9 @@ class ChatbotGUI(QWidget):
     # ── Models ───────────────────────────────────────────────────────
 
     def _populate_models(self):
+        if self._model_fetch_in_progress:
+            return
+        self._model_fetch_in_progress = True
         self.model_combo.clear()
         self.model_combo.addItem("Loading models…")
         self.model_combo.setEnabled(False)
@@ -2573,10 +2601,12 @@ class ChatbotGUI(QWidget):
         self._model_worker.start()
 
     def _on_models_fetched(self, model_names: list):
+        self._model_fetch_in_progress = False
         self.model_combo.clear()
         from chatbot.chatbot_thread import is_ollama_running
 
         if not model_names:
+            self._pending_ollama_request = False
             self.model_combo.addItem("No models found")
             self.model_combo.setEnabled(False)
             if is_ollama_running():
@@ -2615,6 +2645,9 @@ class ChatbotGUI(QWidget):
         if chosen_idx >= 0:
             self.model_combo.setCurrentIndex(chosen_idx)
         self.model_combo.setEnabled(True)
+        if self._pending_ollama_request:
+            self._pending_ollama_request = False
+            QTimer.singleShot(0, self.ask_ollama)
 
     # ── Thinking / retry / regenerate ────────────────────────────────
 
@@ -2766,14 +2799,21 @@ class ChatbotGUI(QWidget):
         text = user_text.casefold()
 
         list_intents = (
-            "available signals", "list signals", "show signals",
+            "available signals", "available simulation signals",
+            "list signals", "list the signals", "list all signals",
+            "list available simulation signals",
+            "show signals", "show all signals",
+            "show available signals",
             "what signals", "which signals", "signal names",
+            "display signals", "display all signals",
+            "display available signals",
         )
         stat_aliases = {
             "peak_to_peak": ("peak-to-peak", "peak to peak", "peak-to peak", "p-p"),
             "min": ("minimum", "min"),
             "max": ("maximum", "max"),
             "mean": ("average", "mean", "avg"),
+            "std": ("standard deviation", "std deviation", "stddev"),
             "rms": ("rms", "root mean square"),
         }
 
@@ -2834,11 +2874,23 @@ class ChatbotGUI(QWidget):
                 f"- {name}" for name in signals
             )
 
-        # Match an actual signal name in the question; prefer the longest name.
-        matches = [
-            str(name).strip() for name in signal_names
-            if str(name).strip() and str(name).strip().casefold() in text
-        ]
+        # Match complete signal tokens, not signal names embedded in
+        # ordinary words (for example, "in" inside "minimum" or "points").
+        # This also supports common ngspice forms such as v(in) and i(v_u1).
+        matches = []
+        for name in signal_names:
+            signal = str(name).strip()
+            if not signal:
+                continue
+
+            signal_pattern = (
+                r"(?<![a-z0-9_])"
+                + re.escape(signal.casefold())
+                + r"(?![a-z0-9_])"
+            )
+            if re.search(signal_pattern, text):
+                matches.append(signal)
+
         matches.sort(key=len, reverse=True)
 
         # eSim plot_i2 probes create a zero-volt source named v_<probe>.
@@ -2868,14 +2920,25 @@ class ChatbotGUI(QWidget):
             signals = list_available_signals(signal_names)
             available = ", ".join(signals) if signals else "none"
             return (
-                "Please include the exact signal name in your question. "
-                f"Available signals: {available}"
+                "Which signal should I use? Please include the exact "
+                f"signal name. Available signals: {available}"
             )
         if len(matches) > 1 and len(matches[0]) == len(matches[1]):
             return "Your question matches multiple signal names. Please specify one exact signal name."
 
         try:
-            stats = calculate_signal_statistics(signal_names, signal_arrays, matches[0])
+            time_values = None
+            if getattr(data, "analysisType", None) == getattr(
+                data, "TRANSIENT_ANALYSIS", 1
+            ):
+                time_values = getattr(data, "x", None)
+
+            stats = calculate_signal_statistics(
+                signal_names,
+                signal_arrays,
+                matches[0],
+                time_values=time_values,
+            )
         except ValueError as exc:
             return str(exc)
 
@@ -2883,12 +2946,15 @@ class ChatbotGUI(QWidget):
             "min": "Minimum",
             "max": "Maximum",
             "mean": "Mean",
+            "std": "Standard deviation",
             "rms": "RMS",
             "peak_to_peak": "Peak-to-peak",
         }
         selected_stats = requested_stats or list(labels)
         lines = [f"Simulation results for {stats['signal']}:"]
         lines.append(f"Samples used: {stats['sample_count']}")
+        if "rms" in selected_stats:
+            lines.append(f"RMS method: {stats['rms_method']}")
         for key in selected_stats:
             lines.append(f"{labels[key]}: {stats[key]:.6g}")
         return "\n".join(lines)
@@ -2907,19 +2973,33 @@ class ChatbotGUI(QWidget):
         if user_text and not staged_paths:
             results_response = self._handle_simulation_results_question(user_text)
 
-        # Ordinary AI and image requests still require an available model.
-        selected = self.model_combo.currentText()
-        if results_response is None and (
-            not selected
-            or selected == "No models found"
-            or selected == "Loading models…"
-        ):
-            self.status_label.setText(
-                "⚠️ No model available. Make sure Ollama is running "
-                "and you have pulled a model."
-            )
-            self._populate_models()
-            return
+        # Start Ollama only when an ordinary AI or image request needs it.
+        if results_response is None:
+            from chatbot.chatbot_thread import is_ollama_running
+
+            if not is_ollama_running():
+                self._pending_ollama_request = True
+                self.status_label.setText(
+                    "Starting Ollama for your request..."
+                )
+                worker = self.__dict__.get("_boot_worker")
+                if worker is None or not worker.isRunning():
+                    self._boot_server_then_check()
+                return
+
+            selected = self.model_combo.currentText()
+            if (
+                not selected
+                or selected == "No models found"
+                or selected == "Loading models…"
+            ):
+                self._pending_ollama_request = True
+                self.status_label.setText(
+                    "Checking installed Ollama models..."
+                )
+                if not self._model_fetch_in_progress and not self._model_setup_in_progress:
+                    self._check_and_pull_models()
+                return
 
         if self._viewing_past_session:
             self._viewing_past_session = False

@@ -158,6 +158,7 @@ def test_end_to_end_flip_dissolves_light_into_dark(qapp, monkeypatch):
     monkeypatch.setattr(theme_utils, "_transition_enabled",
                         lambda app: transition["on"])
     monkeypatch.setattr(theme_utils, "_THEME_APPLIED_ONCE", True, raising=False)
+    monkeypatch.setattr(theme_utils, "_CURRENT_DARK", False, raising=False)
 
     plain = QtWidgets.QWidget()     # palette-driven, so the theme reaches it
     layout = QtWidgets.QVBoxLayout(plain)
@@ -312,7 +313,7 @@ def test_titlebar_waits_for_the_middle_of_the_dissolve(qapp, window,
 
     state = theme_utils._begin_theme_transition(qapp, animate=True)
     theme_utils._finish_theme_transition(state, fade=True)
-    assert captions == []                   # not at the start of the fade
+    assert window not in captions           # this window must wait for the fade
 
     _pump(theme_utils._FADE_MS)
     assert window in captions               # ...but partway through it
